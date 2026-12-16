@@ -1,175 +1,167 @@
-"""Solana hourly bars bot, sprint variant: faster momentum rotation.
+"""Hourly Solana rotation bot, second sprint edition.
 
-A quicker-tempo sibling of a slow rotation strategy: ranks the
-universe every bar by a blend of 8h/24h returns and the EMA(4)/EMA(18)
-gap, volatility-damped, and holds the top 4 names. Exposure scales
-with market breadth: near-full when the median symbol trends up, a
-quarter book when only leaders do, and a small probe in the least-bad
-names when everything trends down, so a cold 72h window bleeds far
-less than buy-and-hold while still trading. Rebalances every 8 bars
-in two steps (sells, then buys next bar, since sell proceeds cannot
-fund same-reply buys), with a -5% stop and a tighter trailing exit
-off each position's peak value. Deterministic: no clock, no
-randomness, sorted iteration everywhere.
+Idea in one breath: rank every symbol by how far its close has
+travelled over the last day and a half, keep only the names still
+climbing, park in cash when the whole board is red, and cut any
+holding that sags far enough below what it cost. Rebalance on a
+slow cadence so fees and price impact stay small next to the move
+being chased. Everything is deterministic: sorted symbols, fixed
+windows, no clock, no dice.
 """
 
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-import makefun_bars  # noqa: E402
+import makefun_bars
 
-SLIPPAGE_BPS = 400
-REBALANCE_EVERY = 8
-TOP_N = 4
+LOOKBACK_SHORT = 10
+LOOKBACK_LONG = 30
+REBALANCE_EVERY = 6
+MAX_NAMES = 3
+STOP_FRACTION = 0.935
+SLIPPAGE_BPS = 250
 
-history = {}      # symbol -> [close, ...] in bar order
-ema_fast = {}
-ema_slow = {}
-peak_ratio = {}   # symbol -> best value/cost seen while held
-traded_bars = 0   # non-warmup batches answered
-orders_sent = 0
-buy_phase = False  # next bar executes the buy leg of a rebalance
+closes = {}
+peak_close = {}
+bars_seen = 0
+pending_buys = []
 
 
-def update_history(batch):
+def note_closes(batch):
     for bar in batch["bars"]:
-        sym = bar["symbol"]
-        close = int(bar["c"])
-        history.setdefault(sym, []).append(close)
-        if sym in ema_fast:
-            ema_fast[sym] += (close - ema_fast[sym]) * 2 / 5
-            ema_slow[sym] += (close - ema_slow[sym]) * 2 / 19
-        else:
-            ema_fast[sym] = float(close)
-            ema_slow[sym] = float(close)
+        symbol = bar["symbol"]
+        price = int(bar["c"])
+        series = closes.setdefault(symbol, [])
+        series.append(price)
+        if len(series) > 96:
+            del series[: len(series) - 96]
+        if price > peak_close.get(symbol, 0):
+            peak_close[symbol] = price
 
 
-def score(sym):
-    closes = history.get(sym, [])
-    if len(closes) < 9:
+def momentum(symbol):
+    series = closes.get(symbol, [])
+    if len(series) <= LOOKBACK_LONG:
         return None
-    last = closes[-1]
-    ret8 = last / closes[-9] - 1
-    ret24 = last / closes[-25] - 1 if len(closes) >= 25 else ret8
-    gap = ema_fast[sym] / ema_slow[sym] - 1
-    rets = [closes[i] / closes[i - 1] - 1 for i in range(max(1, len(closes) - 18), len(closes))]
-    vol = statistics.pstdev(rets) if len(rets) > 2 else 0.01
-    raw = 0.55 * ret8 + 0.25 * ret24 + 0.20 * gap * 3
-    return raw / (1 + 10 * vol)
+    now = series[-1]
+    short_leg = now / series[-1 - LOOKBACK_SHORT] - 1.0
+    long_leg = now / series[-1 - LOOKBACK_LONG] - 1.0
+    wiggles = []
+    for i in range(len(series) - 12, len(series)):
+        if series[i - 1] > 0:
+            wiggles.append(abs(series[i] / series[i - 1] - 1.0))
+    chop = sum(wiggles) / len(wiggles) if wiggles else 0.0
+    return (0.6 * short_leg + 0.4 * long_leg) / (1.0 + 8.0 * chop)
 
 
-def targets(state):
-    """(symbol -> target fraction of equity) for this bar."""
+def ranked_symbols(state):
     scored = []
-    for sym in sorted(history):
-        s = score(sym)
-        if s is not None and state.close(sym) is not None:
-            scored.append((s, sym))
-    if not scored:
-        return {}
-    scored.sort(reverse=True)
-    median = statistics.median(s for s, _ in scored)
-    positive = [(s, sym) for s, sym in scored if s > 0]
-    if median > 0 and len(positive) >= 4:
-        picks, exposure = positive[:TOP_N], 0.95
-    elif positive:
-        # Leaders only: quarter book, the rest stays in cash.
-        picks, exposure = positive[:TOP_N], 0.25
-    else:
-        picks, exposure = scored[:2], 0.08
-    max_weight = state.hello["caps"]["max_weight_bps"] / 10_000
-    weights = {sym: max(s, 0.002) for s, sym in picks}
-    total = sum(weights.values())
-    return {sym: min(exposure * w / total, max_weight * 0.98) for sym, w in weights.items()}
+    for symbol in sorted(state.symbols):
+        value = momentum(symbol)
+        if value is not None and state.close(symbol):
+            scored.append((value, symbol))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    return scored
 
 
-def sell_order(state, sym, qty):
-    return {"side": "sell", "symbol": sym, "qty": qty, "max_slippage_bps": SLIPPAGE_BPS}
+def sell_order(state, symbol):
+    holding = state.positions.get(symbol)
+    if holding is None or holding.qty <= 0:
+        return None
+    return {
+        "side": "sell",
+        "symbol": symbol,
+        "qty": holding.qty,
+        "max_slippage_bps": SLIPPAGE_BPS,
+    }
 
 
-def risk_exits(state):
-    """Stop-loss / trailing sells, checked every bar."""
+def stopped_out(state, symbol):
+    holding = state.positions.get(symbol)
+    price = state.close(symbol)
+    if holding is None or not price or holding.qty <= 0:
+        return False
+    worth = state.value(symbol, holding.qty)
+    return worth < holding.cost * STOP_FRACTION
+
+
+def plan_buys(state, winners, exposure):
+    if not winners or exposure <= 0:
+        return []
+    budget = int(state.equity * exposure)
+    per_name = budget // len(winners)
     orders = []
-    for sym in sorted(state.positions):
-        held = state.positions[sym]
-        if held.cost <= 0:
+    cash_left = state.cash
+    for symbol in winners:
+        room = state.weight_room(symbol)
+        spend = min(per_name, room, cash_left)
+        if spend <= 0:
             continue
-        ratio = state.value(sym, held.qty) / held.cost
-        peak_ratio[sym] = max(peak_ratio.get(sym, ratio), ratio)
-        if ratio < 0.95 or (peak_ratio[sym] > 1.06 and ratio < peak_ratio[sym] * 0.97):
-            orders.append(sell_order(state, sym, held.qty))
-            peak_ratio.pop(sym, None)
-    return orders
-
-
-def sell_leg(state, goal):
-    orders = []
-    for sym in sorted(state.positions):
-        held = state.positions[sym]
-        value = state.value(sym, held.qty)
-        want = goal.get(sym, 0.0) * state.equity
-        if want <= 0:
-            orders.append(sell_order(state, sym, held.qty))
-            peak_ratio.pop(sym, None)
-        elif value > want * 1.6 and value - want > state.equity * 0.04:
-            excess = int(held.qty * (value - want) / value)
-            if excess > 0:
-                orders.append(sell_order(state, sym, excess))
-    return orders
-
-
-def buy_leg(state, goal):
-    orders = []
-    cash = state.cash
-    min_notional = int(state.hello["fees"]["min_notional_quote_units"])
-    for sym in sorted(goal, key=lambda s: -goal[s]):
-        held = state.positions.get(sym)
-        value = state.value(sym, held.qty) if held else 0
-        diff = int(goal[sym] * state.equity) - value
-        amount = min(diff, int(cash * 0.98), state.weight_room(sym))
-        if amount >= max(min_notional * 2, state.equity // 60):
-            orders.append({"side": "buy", "symbol": sym,
-                           "notional_quote_units": amount,
-                           "max_slippage_bps": SLIPPAGE_BPS})
-            cash -= amount
+        impact = state.impact_bps(symbol, spend)
+        if impact is not None and impact > 150:
+            spend = spend // 2
+        if spend <= 0:
+            continue
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": symbol,
+                "notional_quote_units": spend,
+                "max_slippage_bps": SLIPPAGE_BPS,
+            }
+        )
+        cash_left -= spend
     return orders
 
 
 def on_batch(state, batch):
-    global traded_bars, orders_sent, buy_phase
-    update_history(batch)
+    global bars_seen, pending_buys
+    note_closes(batch)
+    bars_seen += 1
     if state.warming_up:
         return []
-    traded_bars += 1
-    cap = state.hello["caps"]["max_orders_per_bar"]
-    orders = risk_exits(state)
-    stopped = {o["symbol"] for o in orders}
-    if buy_phase:
-        buy_phase = False
-        goal = targets(state)
-        orders += [o for o in buy_leg(state, goal) if o["symbol"] not in stopped]
-    elif traded_bars % REBALANCE_EVERY == 1:
-        goal = targets(state)
-        orders += [o for o in sell_leg(state, goal) if o["symbol"] not in stopped]
-        buy_phase = True
-    # Guardrail insurance: at least 8 trades. If rotation has been
-    # quiet late in the window, add a small probe buy in the leader.
-    if traded_bars >= 48 and orders_sent + len(orders) < 9 and not orders:
-        goal = targets(state)
-        if goal:
-            sym = max(goal, key=lambda s: goal[s])
-            amount = min(state.equity // 25, int(state.cash * 0.5), state.weight_room(sym))
-            min_notional = int(state.hello["fees"]["min_notional_quote_units"])
-            if amount >= min_notional * 2:
-                orders.append({"side": "buy", "symbol": sym,
-                               "notional_quote_units": amount,
-                               "max_slippage_bps": SLIPPAGE_BPS})
-    orders = orders[:cap]
-    orders_sent += len(orders)
-    return orders
+    orders = []
+    for symbol in sorted(state.positions):
+        if stopped_out(state, symbol):
+            order = sell_order(state, symbol)
+            if order:
+                orders.append(order)
+    if orders:
+        pending_buys = []
+        return orders
+    if pending_buys:
+        buys = pending_buys
+        pending_buys = []
+        return buys
+    if bars_seen % REBALANCE_EVERY != 0:
+        return []
+    board = ranked_symbols(state)
+    if not board:
+        return []
+    climbers = [symbol for value, symbol in board if value > 0][:MAX_NAMES]
+    median_value = board[len(board) // 2][0]
+    if climbers and median_value > 0:
+        exposure = 0.92
+        winners = climbers
+    elif climbers:
+        exposure = 0.45
+        winners = climbers[:2]
+    else:
+        exposure = 0.10
+        winners = [board[0][1]]
+    exits = []
+    for symbol in sorted(state.positions):
+        if symbol not in winners:
+            order = sell_order(state, symbol)
+            if order:
+                exits.append(order)
+    buys = plan_buys(state, winners, exposure)
+    if exits:
+        pending_buys = buys
+        return exits
+    return buys
 
 
 if __name__ == "__main__":
